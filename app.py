@@ -1369,26 +1369,70 @@ if st.session_state.page == "stackmap":
             return _mv[ticker] / _grand * 100
         return snapshot
 
-    # ── KPI header ──
+    # ── Resolve the curated map against your LIVE holdings ───────────────────
+    # A gap candidate you now own is auto-promoted into that layer's owned set,
+    # and a gap with any owned candidate is treated as filled and removed.
+    owned_set = {t for t, mv in _mv.items() if mv > 0}
+    mapped    = set()
+    resolved_layers = []
+    fills = []  # (layer_name, gap_label, [tickers]) for the "newly filled" banner
+
+    for layer in stack["layers"]:
+        primary = [dict(h, filled=False) for h in layer["primary"]]
+        have    = {h["ticker"] for h in layer["primary"]}
+        for h in layer["primary"]:
+            mapped.add(h["ticker"])
+        for s in layer["secondary"]:
+            mapped.add(s["ticker"])
+        gaps_out = []
+        for gap in layer["gaps"]:
+            for c in gap["candidates"]:
+                mapped.add(c["ticker"])
+            owned_c = [c for c in gap["candidates"]
+                       if c["ticker"] in owned_set and c["ticker"] not in have]
+            if owned_c:
+                note = gap["label"].split(":", 1)[-1].strip()
+                for c in owned_c:
+                    primary.append({"ticker": c["ticker"], "w": 0.0,
+                                    "note": f"fills {note}", "filled": True})
+                    have.add(c["ticker"])
+                fills.append((layer["name"], gap["label"], [c["ticker"] for c in owned_c]))
+            else:
+                gaps_out.append(gap)
+        resolved_layers.append({**layer, "primary": primary, "gaps": gaps_out})
+
+    resolved = {**stack, "layers": resolved_layers}
+    unmapped = sorted(owned_set - mapped)
+
+    # ── KPI header (all computed from the resolved, live structure) ──
     _prim = [(h["ticker"], weight_of(h["ticker"], h.get("w", 0.0)))
-             for layer in stack["layers"] for h in layer["primary"]]
+             for layer in resolved_layers for h in layer["primary"]]
     _sector_pct = sum(w for _, w in _prim)
     _n_hold     = len({t for t, _ in _prim})
-    _n_layers   = len(stack["layers"])
-    _n_gaps     = sum(len(layer["gaps"]) for layer in stack["layers"])
+    _n_layers   = len(resolved_layers)
+    _n_gaps     = sum(len(layer["gaps"]) for layer in resolved_layers)
 
     st.caption(
-        f"{stack['sector']} · {'live weights from your Google Sheet' if _live else 'snapshot weights'} "
-        f"· % = share of total portfolio (Equities + Fixed Income + Cash) · "
-        f"ratings & gap candidates are the curated {stack['snapshot_date']} snapshot "
-        f"(qualitative, not investment advice)."
+        f"{stack['sector']} · {'live from your Google Sheet' if _live else 'snapshot weights'} "
+        f"· auto-updates when you trade: buy a gap candidate and it moves into Owned, "
+        f"its filled gap drops off, and every count & wheel re-computes · "
+        f"% = share of total portfolio (Equities + Fixed Income + Cash) · "
+        f"ratings are the curated {stack['snapshot_date']} snapshot (not investment advice)."
     )
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(f"{stack['sector']} weight", f"{_sector_pct:.1f}%", help="Sum of primary holdings in this sector")
+    k1.metric(f"{stack['sector']} weight", f"{_sector_pct:.1f}%", help="Sum of owned holdings in this sector")
     k2.metric("Holdings here", _n_hold)
     k3.metric("Layers", _n_layers)
     k4.metric("Open gaps", _n_gaps)
+
+    if fills:
+        msg = "  ·  ".join(f"**{g.split(':',1)[-1].strip()}** via {', '.join(tk)}"
+                           for _, g, tk in fills)
+        st.success(f"✓ Gap(s) filled from your holdings: {msg} — promoted to Owned and removed from gaps.")
+    if unmapped:
+        st.info("🆕 New holdings not yet mapped into this sector's layers: **"
+                + ", ".join(unmapped) + "** — ask Claude to classify them (see below).")
 
     st.markdown("---")
 
@@ -1398,7 +1442,7 @@ if st.session_state.page == "stackmap":
     with cen_l:
         st.markdown("**Option A — Layer donut** (weight by layer)")
         _segs = []
-        for i, layer in enumerate(stack["layers"]):
+        for i, layer in enumerate(resolved_layers):
             lw = sum(weight_of(h["ticker"], h.get("w", 0.0)) for h in layer["primary"])
             if lw > 0:
                 _segs.append((layer["name"], lw, _LAYER_COLORS[i % len(_LAYER_COLORS)]))
@@ -1408,32 +1452,38 @@ if st.session_state.page == "stackmap":
     with cen_r:
         st.markdown("**Option B — Sunburst** (click a layer to drill into holdings)")
         with st.container(border=True):
-            st.plotly_chart(stack_sunburst(stack, weight_of), width='stretch',
+            st.plotly_chart(stack_sunburst(resolved, weight_of), width='stretch',
                             config={"displayModeBar": False})
 
     st.markdown("---")
 
-    # ── Per-layer detail: owned chips + gap candidate cards ──
+    # ── Per-layer detail: owned chips + remaining gap candidate cards ──
     st.subheader("Layers — what you own and where the gaps are")
 
     def _moat_color(m):   return "#15a65b" if m == "wide" else "#64748b"
     def _fcf_color(f):    return {"++": "#15a65b", "+": "#2563eb", "-": "#e11d48"}.get(f, "#64748b")
     def _pe_color(p):     return {"low": "#15a65b", "mid": "#2563eb"}.get(p, "#e11d48")
 
-    for i, layer in enumerate(stack["layers"]):
+    for i, layer in enumerate(resolved_layers):
         lw = sum(weight_of(h["ticker"], h.get("w", 0.0)) for h in layer["primary"])
         tag = f" · {layer['tag']}" if layer.get("tag") else ""
         with st.expander(f"{layer['name']} — {lw:.2f}%{tag}", expanded=(i == 0)):
-            # Owned (primary) holdings as chips
+            # Owned (primary) holdings as chips; auto-promoted ones get a green ✓
             if layer["primary"]:
                 chips = ""
                 for h in layer["primary"]:
                     w = weight_of(h["ticker"], h.get("w", 0.0))
+                    if h.get("filled"):
+                        bg, bd, fg = "#e4f6ec", "#86efac", "#15a65b"
+                        mark = "✓ "
+                    else:
+                        bg, bd, fg = "#eef2ff", "#c7d2fe", "#4f46e5"
+                        mark = ""
                     chips += (
                         f'<span style="display:inline-block;margin:3px 6px 3px 0;padding:6px 11px;'
-                        f'background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;font-size:.8rem;">'
-                        f'<b style="color:#4f46e5;">{h["ticker"]}</b> '
-                        f'<span style="color:#4f46e5;font-weight:700;">{w:.2f}%</span>'
+                        f'background:{bg};border:1px solid {bd};border-radius:10px;font-size:.8rem;">'
+                        f'<b style="color:{fg};">{mark}{h["ticker"]}</b> '
+                        f'<span style="color:{fg};font-weight:700;">{w:.2f}%</span>'
                         f'<span style="color:#64748b;"> · {h["note"]}</span></span>'
                     )
                 st.markdown("**Owned** " + chips, unsafe_allow_html=True)
@@ -1450,7 +1500,7 @@ if st.session_state.page == "stackmap":
                 st.markdown('<span style="color:#64748b;font-size:.78rem;">Secondary role '
                             '(weight counted in its primary layer):</span><br>' + chips,
                             unsafe_allow_html=True)
-            # Gaps + candidate cards
+            # Remaining (unfilled) gaps + candidate cards
             for gap in layer["gaps"]:
                 st.markdown(f'<div style="margin-top:10px;font-weight:700;color:#0f1b2d;">'
                             f'{gap["label"]}</div>', unsafe_allow_html=True)
@@ -1470,7 +1520,33 @@ if st.session_state.page == "stackmap":
                         unsafe_allow_html=True,
                     )
             if not layer["gaps"]:
-                st.caption("No open gap candidates flagged for this layer.")
+                st.caption("✓ No open gaps in this layer.")
+
+    # ── Ask Claude to refresh the recommendations ──
+    st.markdown("---")
+    st.subheader("🤖 Refresh recommendations with Claude")
+    _owned_list = ", ".join(sorted(owned_set)) or "(none)"
+    _open = "; ".join(f"{ly['name']}: {g['label']}"
+                      for ly in resolved_layers for g in ly["gaps"]) or "(none)"
+    _prompt = (
+        f"Update my {stack['sector']} stack map. My current holdings are: {_owned_list}. "
+        f"Open gaps right now are: {_open}. Re-rate the top-3 candidates per open gap "
+        f"(moat, FCF, P/E) from the latest results, flag any new gaps, and give me the "
+        f"updated stack_data.py entry for this sector."
+    )
+    from urllib.parse import quote as _urlq
+    _claude_url = "https://claude.ai/new?q=" + _urlq(_prompt)
+    st.markdown(
+        f'<a href="{_claude_url}" target="_blank" style="text-decoration:none;">'
+        f'<span style="display:inline-block;background:#4f46e5;color:#fff;font-weight:700;'
+        f'padding:9px 18px;border-radius:10px;">Open Claude with this request ↗</span></a>',
+        unsafe_allow_html=True,
+    )
+    st.caption("This opens a new Claude chat pre-filled with your live holdings and open gaps. "
+               "Claude returns updated ratings; those get applied to this page by updating "
+               "stack_data.py (ask your Claude Code session to commit them).")
+    with st.expander("Copy the prompt / context instead"):
+        st.code(_prompt, language=None)
 
     st.caption("† latest results not re-checked · Moat wide = durable advantage · "
                "FCF ++ strong / + positive / − negative · P/E low→v.high. "
