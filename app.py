@@ -40,6 +40,7 @@ from data_feed import (
     get_market_extras,
     get_earnings_dates,
 )
+from stack_data import STACKS
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page config
@@ -205,21 +206,28 @@ def _num(v):
 _WHEEL_FG   = "#0f1b2d"
 _WHEEL_MUTE = "#94a3b8"
 
-def allocation_donut(segments):
+def allocation_donut(segments, mode="money", center_label="ALLOCATION"):
     """Donut of portfolio allocation.
-    `segments` is a list of (label, value, color); zero/empty slices are dropped."""
+    `segments` is a list of (label, value, color); zero/empty slices are dropped.
+    mode='money' → center/hover in dollars; mode='pct' → values are already
+    percentages of the portfolio (center shows their sum)."""
     segments = [(l, float(v), c) for (l, v, c) in segments if v and float(v) > 0]
     labels  = [s[0] for s in segments]
     values  = [s[1] for s in segments]
     colors  = [s[2] for s in segments]
     total   = sum(values)
-    center  = f"${total/1e6:,.2f}M" if total >= 1e6 else f"${total:,.0f}"
+    if mode == "pct":
+        center = f"{total:.1f}%"
+        hovertmpl = "%{label}: %{value:.2f}% of portfolio<extra></extra>"
+    else:
+        center = f"${total/1e6:,.2f}M" if total >= 1e6 else f"${total:,.0f}"
+        hovertmpl = "%{label}: $%{value:,.0f} (%{percent})<extra></extra>"
     fig = go.Figure(go.Pie(
         labels=labels, values=values,
         hole=0.64, sort=False, direction="clockwise",
         marker=dict(colors=colors, line=dict(color="#ffffff", width=2)),
         textinfo="percent", textfont=dict(size=11, color="#ffffff"),
-        hovertemplate="%{label}: $%{value:,.0f} (%{percent})<extra></extra>",
+        hovertemplate=hovertmpl,
     ))
     fig.update_layout(
         showlegend=True,
@@ -228,7 +236,7 @@ def allocation_donut(segments):
         margin=dict(t=6, b=6, l=6, r=6), height=236,
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         annotations=[dict(text=f"<b>{center}</b><br><span style='font-size:10px;color:"
-                          f"{_WHEEL_MUTE}'>ALLOCATION</span>",
+                          f"{_WHEEL_MUTE}'>{center_label}</span>",
                           x=0.5, y=0.5, showarrow=False,
                           font=dict(size=17, color=_WHEEL_FG))],
     )
@@ -252,6 +260,46 @@ def return_gauge(pct):
     fig.update_layout(margin=dict(t=10, b=0, l=18, r=18), height=200,
                       paper_bgcolor="rgba(0,0,0,0)",
                       font=dict(color=_WHEEL_FG))
+    return fig
+
+_LAYER_COLORS = ["#4f46e5", "#7c3aed", "#0ea5a4", "#2563eb", "#db2777",
+                 "#0891b2", "#65a30d", "#f59e0b", "#e11d48", "#8b5cf6"]
+
+def stack_sunburst(stack, weight_of):
+    """Sector → Layer → Holding drill-down wheel. `weight_of(ticker, snapshot)`
+    returns the live-or-snapshot weight for a primary holding."""
+    sector = stack["sector"]
+    ids, labels, parents, values, colors = [sector], [sector], [""], [0.0], ["#ffffff"]
+    sector_total = 0.0
+    for i, layer in enumerate(stack["layers"]):
+        lcol = _LAYER_COLORS[i % len(_LAYER_COLORS)]
+        lid = f"L::{layer['name']}"
+        layer_total = 0.0
+        for h in layer["primary"]:
+            w = weight_of(h["ticker"], h.get("w", 0.0))
+            if w <= 0:
+                continue
+            hid = f"{lid}::{h['ticker']}"
+            ids.append(hid); labels.append(h["ticker"]); parents.append(lid)
+            values.append(w); colors.append(lcol)
+            layer_total += w
+        if layer_total <= 0:
+            continue
+        ids.append(lid); labels.append(layer["name"]); parents.append(sector)
+        values.append(layer_total); colors.append(lcol)
+        sector_total += layer_total
+    values[0] = sector_total
+    fig = go.Figure(go.Sunburst(
+        ids=ids, labels=labels, parents=parents, values=values,
+        branchvalues="total", sort=False,
+        marker=dict(colors=colors, line=dict(color="#ffffff", width=1.5)),
+        insidetextorientation="radial",
+        hovertemplate="<b>%{label}</b><br>%{value:.2f}% of portfolio<extra></extra>",
+        texttemplate="%{label}",
+    ))
+    fig.update_layout(margin=dict(t=6, b=6, l=6, r=6), height=430,
+                      paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(color=_WHEEL_FG, size=11))
     return fig
 
 def diff_positions(old_map, new_map, source):
@@ -1284,6 +1332,153 @@ if st.session_state.page == "changelog":
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# ██████  STACK MAPS PAGE
+# ─────────────────────────────────────────────────────────────────────────────
+if st.session_state.page == "stackmap":
+
+    col_back, col_title = st.columns([1, 9])
+    with col_back:
+        if st.button("← Dashboard"):
+            st.session_state.page = "main"
+            st.rerun()
+    with col_title:
+        st.title("🧩 Stack Maps")
+
+    # Sector picker (only AI / Tech for now; rollout adds more).
+    sector_name = st.selectbox("Sector", list(STACKS.keys()), index=0)
+    stack = STACKS[sector_name]
+
+    # ── Live weights from the Google Sheet (fall back to the snapshot %) ──
+    _sp = load_portfolio()
+    _mv = {}
+    if _sp is not None and not _sp.empty:
+        _q = get_quotes(tuple(str(r.iloc[0]).strip().upper() for _, r in _sp.iterrows()))
+        for _, r in _sp.iterrows():
+            tk = str(r.iloc[0]).strip().upper()
+            qy = float(r.iloc[2]) if (len(r) > 2 and pd.notna(r.iloc[2])) else 0
+            cur = _q.get(tk, {}).get("current")
+            if cur is not None:
+                _mv[tk] = _mv.get(tk, 0.0) + cur * qy
+    _grand = sum(_mv.values()) + float(load_fixed_income()["Quantity"].sum()) + get_cash()
+    _live = bool(_mv) and _grand > 0
+
+    def weight_of(ticker, snapshot):
+        """Live weight (% of total portfolio) if the ticker has a live price,
+        else the 11/25 snapshot value."""
+        if ticker in _mv and _grand > 0:
+            return _mv[ticker] / _grand * 100
+        return snapshot
+
+    # ── KPI header ──
+    _prim = [(h["ticker"], weight_of(h["ticker"], h.get("w", 0.0)))
+             for layer in stack["layers"] for h in layer["primary"]]
+    _sector_pct = sum(w for _, w in _prim)
+    _n_hold     = len({t for t, _ in _prim})
+    _n_layers   = len(stack["layers"])
+    _n_gaps     = sum(len(layer["gaps"]) for layer in stack["layers"])
+
+    st.caption(
+        f"{stack['sector']} · {'live weights from your Google Sheet' if _live else 'snapshot weights'} "
+        f"· % = share of total portfolio (Equities + Fixed Income + Cash) · "
+        f"ratings & gap candidates are the curated {stack['snapshot_date']} snapshot "
+        f"(qualitative, not investment advice)."
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"{stack['sector']} weight", f"{_sector_pct:.1f}%", help="Sum of primary holdings in this sector")
+    k2.metric("Holdings here", _n_hold)
+    k3.metric("Layers", _n_layers)
+    k4.metric("Open gaps", _n_gaps)
+
+    st.markdown("---")
+
+    # ── Two centerpieces side by side (pick your favorite) ──
+    st.subheader("Allocation wheels")
+    cen_l, cen_r = st.columns(2)
+    with cen_l:
+        st.markdown("**Option A — Layer donut** (weight by layer)")
+        _segs = []
+        for i, layer in enumerate(stack["layers"]):
+            lw = sum(weight_of(h["ticker"], h.get("w", 0.0)) for h in layer["primary"])
+            if lw > 0:
+                _segs.append((layer["name"], lw, _LAYER_COLORS[i % len(_LAYER_COLORS)]))
+        with st.container(border=True):
+            st.plotly_chart(allocation_donut(_segs, mode="pct", center_label="OF PORTFOLIO"),
+                            width='stretch', config={"displayModeBar": False})
+    with cen_r:
+        st.markdown("**Option B — Sunburst** (click a layer to drill into holdings)")
+        with st.container(border=True):
+            st.plotly_chart(stack_sunburst(stack, weight_of), width='stretch',
+                            config={"displayModeBar": False})
+
+    st.markdown("---")
+
+    # ── Per-layer detail: owned chips + gap candidate cards ──
+    st.subheader("Layers — what you own and where the gaps are")
+
+    def _moat_color(m):   return "#15a65b" if m == "wide" else "#64748b"
+    def _fcf_color(f):    return {"++": "#15a65b", "+": "#2563eb", "-": "#e11d48"}.get(f, "#64748b")
+    def _pe_color(p):     return {"low": "#15a65b", "mid": "#2563eb"}.get(p, "#e11d48")
+
+    for i, layer in enumerate(stack["layers"]):
+        lw = sum(weight_of(h["ticker"], h.get("w", 0.0)) for h in layer["primary"])
+        tag = f" · {layer['tag']}" if layer.get("tag") else ""
+        with st.expander(f"{layer['name']} — {lw:.2f}%{tag}", expanded=(i == 0)):
+            # Owned (primary) holdings as chips
+            if layer["primary"]:
+                chips = ""
+                for h in layer["primary"]:
+                    w = weight_of(h["ticker"], h.get("w", 0.0))
+                    chips += (
+                        f'<span style="display:inline-block;margin:3px 6px 3px 0;padding:6px 11px;'
+                        f'background:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;font-size:.8rem;">'
+                        f'<b style="color:#4f46e5;">{h["ticker"]}</b> '
+                        f'<span style="color:#4f46e5;font-weight:700;">{w:.2f}%</span>'
+                        f'<span style="color:#64748b;"> · {h["note"]}</span></span>'
+                    )
+                st.markdown("**Owned** " + chips, unsafe_allow_html=True)
+            # Secondary roles
+            if layer["secondary"]:
+                chips = ""
+                for h in layer["secondary"]:
+                    chips += (
+                        f'<span style="display:inline-block;margin:3px 6px 3px 0;padding:5px 10px;'
+                        f'background:#fdf2f8;border:1px solid #fbcfe8;border-radius:10px;font-size:.76rem;">'
+                        f'<b style="color:#be185d;">{h["ticker"]}</b>'
+                        f'<span style="color:#64748b;"> · {h["note"]}</span></span>'
+                    )
+                st.markdown('<span style="color:#64748b;font-size:.78rem;">Secondary role '
+                            '(weight counted in its primary layer):</span><br>' + chips,
+                            unsafe_allow_html=True)
+            # Gaps + candidate cards
+            for gap in layer["gaps"]:
+                st.markdown(f'<div style="margin-top:10px;font-weight:700;color:#0f1b2d;">'
+                            f'{gap["label"]}</div>', unsafe_allow_html=True)
+                cand_cols = st.columns(len(gap["candidates"]))
+                for cc, cand in zip(cand_cols, gap["candidates"]):
+                    star = "†" if cand["stale"] else ""
+                    cc.markdown(
+                        f'<div style="background:#ffffff;border:1px solid #e6eaf1;border-radius:12px;'
+                        f'padding:10px 12px;box-shadow:0 1px 2px rgba(16,30,54,.04);text-align:center;">'
+                        f'<div style="font-size:1.05rem;font-weight:800;color:#0f1b2d;">{cand["ticker"]}{star}</div>'
+                        f'<div style="margin-top:6px;font-size:.72rem;font-weight:700;">'
+                        f'<span style="color:{_moat_color(cand["moat"])};">{cand["moat"]} moat</span></div>'
+                        f'<div style="margin-top:4px;font-size:.72rem;">'
+                        f'<span style="color:{_fcf_color(cand["fcf"])};font-weight:700;">FCF {cand["fcf"]}</span>'
+                        f' · <span style="color:{_pe_color(cand["pe"])};font-weight:700;">P/E {cand["pe"]}</span>'
+                        f'</div></div>',
+                        unsafe_allow_html=True,
+                    )
+            if not layer["gaps"]:
+                st.caption("No open gap candidates flagged for this layer.")
+
+    st.caption("† latest results not re-checked · Moat wide = durable advantage · "
+               "FCF ++ strong / + positive / − negative · P/E low→v.high. "
+               "Prepared by Claude (Anthropic); verify figures before acting.")
+    st.stop()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # ██████  MAIN DASHBOARD PAGE
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1544,7 +1739,7 @@ ticker_banner("🔻 WATCHLIST NEAR 52W LOW",
 st.markdown("---")
 
 # ── Holdings, Watchlist & Fixed Income navigation cards
-nav_1, nav_2, nav_3, nav_4 = st.columns(4)
+nav_1, nav_2, nav_3, nav_4, nav_5 = st.columns(5)
 with nav_1:
     if st.button("📋  View Holdings", type="primary",
                  width="stretch", key="holdings_btn"):
@@ -1564,6 +1759,11 @@ with nav_4:
     if st.button("📝  Change Log", type="primary",
                  width="stretch", key="changelog_btn"):
         st.session_state.page = "changelog"
+        st.rerun()
+with nav_5:
+    if st.button("🧩  Stack Maps", type="primary",
+                 width="stretch", key="stackmap_btn"):
+        st.session_state.page = "stackmap"
         st.rerun()
 
 st.markdown("---")
