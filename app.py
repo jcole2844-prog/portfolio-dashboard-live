@@ -1373,6 +1373,10 @@ if st.session_state.page == "stackmap":
     # A gap candidate you now own is auto-promoted into that layer's owned set,
     # and a gap with any owned candidate is treated as filled and removed.
     owned_set = {t for t, mv in _mv.items() if mv > 0}
+    # Match tolerant of Yahoo's dash vs dot (BRK.B in the map ↔ BRK-B in the sheet).
+    owned_norm = {t.replace(".", "-") for t in owned_set}
+    def _is_owned(tk):
+        return tk in owned_set or tk.replace(".", "-") in owned_norm
     mapped    = set()
     resolved_layers = []
     fills = []  # (layer_name, gap_label, [tickers]) for the "newly filled" banner
@@ -1389,7 +1393,7 @@ if st.session_state.page == "stackmap":
             for c in gap["candidates"]:
                 mapped.add(c["ticker"])
             owned_c = [c for c in gap["candidates"]
-                       if c["ticker"] in owned_set and c["ticker"] not in have]
+                       if _is_owned(c["ticker"]) and c["ticker"] not in have]
             if owned_c:
                 note = gap["label"].split(":", 1)[-1].strip()
                 for c in owned_c:
@@ -1402,7 +1406,21 @@ if st.session_state.page == "stackmap":
         resolved_layers.append({**layer, "primary": primary, "gaps": gaps_out})
 
     resolved = {**stack, "layers": resolved_layers}
-    unmapped = sorted(owned_set - mapped)
+    # "Unmapped" = holdings that appear in NO sector map at all (not merely ones
+    # that belong to a different sector). Build the global mapped universe.
+    global_mapped = set()
+    for _s in STACKS.values():
+        for _ly in _s["layers"]:
+            for _h in _ly["primary"]:
+                global_mapped.add(_h["ticker"])
+            for _h in _ly["secondary"]:
+                global_mapped.add(_h["ticker"])
+            for _g in _ly["gaps"]:
+                for _c0 in _g["candidates"]:
+                    global_mapped.add(_c0["ticker"])
+    global_norm = {m.replace(".", "-") for m in global_mapped}
+    unmapped = sorted(t for t in owned_set
+                      if t not in global_mapped and t.replace(".", "-") not in global_norm)
 
     # ── KPI header (all computed from the resolved, live structure) ──
     _prim = [(h["ticker"], weight_of(h["ticker"], h.get("w", 0.0)))
@@ -1431,29 +1449,17 @@ if st.session_state.page == "stackmap":
                            for _, g, tk in fills)
         st.success(f"✓ Gap(s) filled from your holdings: {msg} — promoted to Owned and removed from gaps.")
     if unmapped:
-        st.info("🆕 New holdings not yet mapped into this sector's layers: **"
-                + ", ".join(unmapped) + "** — ask Claude to classify them (see below).")
+        st.info("🆕 Holdings not yet classified in any stack map: **"
+                + ", ".join(unmapped) + "** — ask Claude to place them (see below).")
 
     st.markdown("---")
 
-    # ── Two centerpieces side by side (pick your favorite) ──
-    st.subheader("Allocation wheels")
-    cen_l, cen_r = st.columns(2)
-    with cen_l:
-        st.markdown("**Option A — Layer donut** (weight by layer)")
-        _segs = []
-        for i, layer in enumerate(resolved_layers):
-            lw = sum(weight_of(h["ticker"], h.get("w", 0.0)) for h in layer["primary"])
-            if lw > 0:
-                _segs.append((layer["name"], lw, _LAYER_COLORS[i % len(_LAYER_COLORS)]))
-        with st.container(border=True):
-            st.plotly_chart(allocation_donut(_segs, mode="pct", center_label="OF PORTFOLIO"),
-                            width='stretch', config={"displayModeBar": False})
-    with cen_r:
-        st.markdown("**Option B — Sunburst** (click a layer to drill into holdings)")
-        with st.container(border=True):
-            st.plotly_chart(stack_sunburst(resolved, weight_of), width='stretch',
-                            config={"displayModeBar": False})
+    # ── Allocation wheel (sunburst: Sector → Layer → Holding) ──
+    st.subheader("Allocation wheel")
+    st.caption("Click a layer to drill into its holdings · click the center to zoom back out.")
+    with st.container(border=True):
+        st.plotly_chart(stack_sunburst(resolved, weight_of), width='stretch',
+                        config={"displayModeBar": False})
 
     st.markdown("---")
 
@@ -1520,7 +1526,7 @@ if st.session_state.page == "stackmap":
                         unsafe_allow_html=True,
                     )
             if not layer["gaps"]:
-                st.caption("✓ No open gaps in this layer.")
+                st.caption("✓ " + layer.get("nogap_note", "No open gaps in this layer."))
 
     # ── Ask Claude to refresh the recommendations ──
     st.markdown("---")
