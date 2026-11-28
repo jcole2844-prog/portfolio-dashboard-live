@@ -265,11 +265,24 @@ def return_gauge(pct):
 _LAYER_COLORS = ["#4f46e5", "#7c3aed", "#0ea5a4", "#2563eb", "#db2777",
                  "#0891b2", "#65a30d", "#f59e0b", "#e11d48", "#8b5cf6"]
 
+def _wrap_label(text, width=12):
+    """Insert <br> breaks so long layer names wrap instead of shrinking to fit.
+    Plotly sunbursts don't wrap on their own, so we do it by word."""
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > width:
+            lines.append(cur); cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        lines.append(cur)
+    return "<br>".join(lines)
+
 def stack_sunburst(stack, weight_of):
     """Sector → Layer → Holding drill-down wheel. `weight_of(ticker, snapshot)`
     returns the live-or-snapshot weight for a primary holding."""
     sector = stack["sector"]
-    ids, labels, parents, values, colors = [sector], [sector], [""], [0.0], ["#ffffff"]
+    ids, labels, parents, values, colors = [sector], [_wrap_label(sector, 10)], [""], [0.0], ["#ffffff"]
     sector_total = 0.0
     for i, layer in enumerate(stack["layers"]):
         lcol = _LAYER_COLORS[i % len(_LAYER_COLORS)]
@@ -285,7 +298,7 @@ def stack_sunburst(stack, weight_of):
             layer_total += w
         if layer_total <= 0:
             continue
-        ids.append(lid); labels.append(layer["name"]); parents.append(sector)
+        ids.append(lid); labels.append(_wrap_label(layer["name"], 12)); parents.append(sector)
         values.append(layer_total); colors.append(lcol)
         sector_total += layer_total
     values[0] = sector_total
@@ -293,13 +306,16 @@ def stack_sunburst(stack, weight_of):
         ids=ids, labels=labels, parents=parents, values=values,
         branchvalues="total", sort=False,
         marker=dict(colors=colors, line=dict(color="#ffffff", width=1.5)),
-        insidetextorientation="radial",
+        insidetextorientation="auto",
+        insidetextfont=dict(size=15, color="#ffffff",
+                            family="Manrope, ui-sans-serif, system-ui, sans-serif"),
         hovertemplate="<b>%{label}</b><br>%{value:.2f}% of portfolio<extra></extra>",
         texttemplate="%{label}",
     ))
-    fig.update_layout(margin=dict(t=6, b=6, l=6, r=6), height=430,
+    fig.update_layout(margin=dict(t=8, b=8, l=8, r=8), height=620,
                       paper_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color=_WHEEL_FG, size=11))
+                      uniformtext=dict(minsize=11, mode="hide"),
+                      font=dict(color=_WHEEL_FG, size=13))
     return fig
 
 def diff_positions(old_map, new_map, source):
